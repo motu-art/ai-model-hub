@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# 运行时数据：SQLite 数据库、下载缓存、模型文件（可达数十 GB）
+data/
+models/
+
+# 密钥（如需配置 HF_TOKEN，请放这些文件里，勿写入 .envrc）
+.env
+.envrc.local
+
+# macOS
+.DS_Store
