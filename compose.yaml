@@ -1,6 +1,8 @@
 services:
   ai-model-hub:
     build: .
+    # 已 docker load 离线镜像时直接使用；本地不存在才走 build
+    image: registry.motu.art/motu/ai-model-hub:latest
     container_name: ai-model-hub
     restart: unless-stopped
     ports:

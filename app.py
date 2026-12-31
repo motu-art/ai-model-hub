@@ -1,4 +1,4 @@
-import os, re, json, sqlite3, threading, shutil, logging
+import os, re, json, time, multiprocessing, sqlite3, threading, shutil, logging
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, unquote
@@ -24,6 +24,8 @@ async def lifespan(app):
 app = FastAPI(title="AI Model Hub", version="1.0.0", lifespan=lifespan)
 pool = ThreadPoolExecutor(max_workers=max(1, int(os.getenv("MAX_DOWNLOADS", "2"))))
 lock = threading.Lock()
+progress_stop = threading.Event()
+active = {}  # job_id -> running download Process, so /pause can terminate it
 
 def db():
     c = sqlite3.connect(DB_PATH, timeout=30)
@@ -36,14 +38,35 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, repo_id TEXT NOT NULL,
             revision TEXT NOT NULL, model_name TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
             status TEXT NOT NULL, message TEXT DEFAULT '', target TEXT NOT NULL,
-            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT DEFAULT ''
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT DEFAULT '',
+            original_url TEXT NOT NULL DEFAULT '',
+            started_at TEXT NOT NULL DEFAULT '', progress_bytes INTEGER NOT NULL DEFAULT 0,
+            total_bytes INTEGER NOT NULL DEFAULT 0, speed_bps REAL NOT NULL DEFAULT 0
         )""")
+        # Older databases predate the progress/traceability columns.
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+        for name, ddl in (
+            ("original_url", "ALTER TABLE jobs ADD COLUMN original_url TEXT NOT NULL DEFAULT ''"),
+            ("started_at", "ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''"),
+            ("progress_bytes", "ALTER TABLE jobs ADD COLUMN progress_bytes INTEGER NOT NULL DEFAULT 0"),
+            ("total_bytes", "ALTER TABLE jobs ADD COLUMN total_bytes INTEGER NOT NULL DEFAULT 0"),
+            ("speed_bps", "ALTER TABLE jobs ADD COLUMN speed_bps REAL NOT NULL DEFAULT 0"),
+        ):
+            if name not in cols:
+                c.execute(ddl)
         c.execute("""CREATE TABLE IF NOT EXISTS models (
             id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, repo_id TEXT NOT NULL,
             model_name TEXT NOT NULL, revision TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '[]',
             path TEXT NOT NULL, files_count INTEGER DEFAULT 0, size_bytes INTEGER DEFAULT 0,
             created_at TEXT NOT NULL, UNIQUE(source, repo_id, revision)
         )""")
+        # v0 bug: the jobs INSERT wrote the model name into the revision column (and the
+        # revision into model_name), so downloads asked for the model name as a revision
+        # and 404ed. Swap those stored values back exactly once, guarded by user_version.
+        if c.execute("PRAGMA user_version").fetchone()[0] < 1:
+            c.execute("UPDATE jobs SET model_name=revision, revision=model_name")
+            c.execute("UPDATE models SET model_name=revision, revision=model_name")
+            c.execute("PRAGMA user_version=1")
         # A process restart must not leave jobs permanently marked as running.
         c.execute("UPDATE jobs SET status='queued', message='服务重启，已重新排队（下载器将复用已有文件）', updated_at=? WHERE status='downloading'",
                   (now(),))
@@ -73,16 +96,19 @@ def parse_model_url(raw):
             raise ValueError("Hugging Face 链接应类似 https://huggingface.co/Qwen/Qwen2.5-7B-Instruct")
         repo = "/".join(parts[:2])
         revision = "main"
+        # For /tree/{rev} and /blob/{rev}/file URLs the revision is only the first path
+        # segment; anything after it is a subfolder or file name, never part of the revision.
         if len(parts) >= 4 and parts[2] in ("tree", "blob"):
-            revision = "/".join(parts[3:]) or "main"
+            revision = parts[3] or "main"
         return "huggingface", repo, revision, repo.split("/")[-1]
     if host in ("modelscope.cn", "www.modelscope.cn"):
-        # Supported forms: /models/org/name, /models/org/name/files, /models/org/name/tree/revision
+        # Supported forms: /models/org/name, /models/org/name/files,
+        # /models/org/name/tree/{rev} and /models/org/name/blob/{rev}/file
         if len(parts) >= 3 and parts[0] == "models":
             repo = "/".join(parts[1:3])
             revision = "master"
             if len(parts) >= 5 and parts[3] in ("tree", "blob"):
-                revision = "/".join(parts[4:]) or "master"
+                revision = parts[4] or "master"
             return "modelscope", repo, revision, repo.split("/")[-1]
         raise ValueError("魔搭链接应类似 https://modelscope.cn/models/Qwen/Qwen2.5-7B-Instruct")
     raise ValueError("暂时只支持 huggingface.co 和 modelscope.cn 的模型链接")
@@ -110,15 +136,94 @@ def scan_size(path):
                 pass
     return count, size
 
+def fmt_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+def fetch_total_size(source, repo_id, revision):
+    """Best-effort total repo size in bytes; 0 means unknown (UI shows an indeterminate bar)."""
+    try:
+        if source == "huggingface":
+            from huggingface_hub import HfApi
+            info = HfApi(token=os.getenv("HF_TOKEN") or None).repo_info(
+                repo_id=repo_id, revision=revision, files_metadata=True)
+            return sum(s.size or 0 for s in (info.siblings or []))
+        # modelscope >= 1.19 renamed ModelApi to HubApi; support both.
+        try:
+            from modelscope.hub.api import HubApi
+            api = HubApi()
+        except ImportError:
+            from modelscope.hub.api import ModelApi
+            api = ModelApi()
+        files = api.get_model_files(model_id=repo_id, revision=revision)
+        if isinstance(files, str):
+            return 0
+        if isinstance(files, dict):
+            files = ((files.get("Data") or {}).get("Files")) or []
+        total = 0
+        for f in files or []:
+            tree = f.get("Type") if isinstance(f, dict) else getattr(f, "Type", None)
+            size = (f.get("Size") if isinstance(f, dict) else getattr(f, "Size", 0)) or 0
+            if tree != "tree":
+                total += int(size)
+        return total
+    except Exception:
+        log.exception("Failed to fetch repo size for %s/%s", source, repo_id)
+        return 0
+
+def progress_tick(samples):
+    """One watcher pass: scan downloading targets, store size + smoothed speed.
+
+    `samples` maps job_id -> (bytes, timestamp, speed) across ticks.
+    """
+    with db() as c:
+        rows = c.execute("SELECT id, target FROM jobs WHERE status='downloading'").fetchall()
+    active = set()
+    for row in rows:
+        job_id = row["id"]
+        active.add(job_id)
+        _, size = scan_size(row["target"])
+        ts = time.monotonic()
+        prev = samples.get(job_id)
+        if prev and ts > prev[1]:
+            inst = max(0.0, (size - prev[0]) / (ts - prev[1]))
+            speed = inst if prev[2] <= 0 else prev[2] * 0.5 + inst * 0.5
+        else:
+            speed = 0.0
+        samples[job_id] = (size, ts, speed)
+        update_job(job_id, progress_bytes=size, speed_bps=speed)
+    return {k: v for k, v in samples.items() if k in active}
+
+def progress_watcher():
+    samples = {}
+    while not progress_stop.is_set():
+        try:
+            samples = progress_tick(samples)
+        except Exception:
+            log.exception("Progress watcher tick failed")
+        progress_stop.wait(2)
+
 def download_job(job_id):
     with db() as c:
         row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
     if not row:
         return
     target = Path(row["target"])
+    # Claim the job; a concurrent pause or another worker may have beaten us to it.
+    with db() as c:
+        cur = c.execute("""UPDATE jobs SET status='downloading', message='正在连接模型仓库',
+            updated_at=?, started_at=?, progress_bytes=0, total_bytes=0, speed_bps=0
+            WHERE id=? AND status='queued'""", (now(), now(), job_id))
+    if not cur.rowcount:
+        return
     try:
-        update_job(job_id, status="downloading", message="正在连接模型仓库")
         target.mkdir(parents=True, exist_ok=True)
+        total = fetch_total_size(row["source"], row["repo_id"], row["revision"])
+        update_job(job_id, total_bytes=total,
+                   message=f"正在下载（仓库共 {fmt_size(total)}）" if total else "正在下载（仓库大小未知）")
         if row["source"] == "huggingface":
             from huggingface_hub import snapshot_download
             token = os.getenv("HF_TOKEN") or None
@@ -132,7 +237,7 @@ def download_job(job_id):
             from modelscope import snapshot_download
             token = os.getenv("MODELSCOPE_TOKEN") or None
             # local_dir keeps the resulting repository in our predictable NAS folder.
-            kwargs = dict(model_id=row["repo_id"], revision=row["revision"],
+            kwargs = dict(model_id=row["repo_id"], revision=row["revision"] or "master",
                           cache_dir=str(DATA_DIR / "modelscope-cache"), local_dir=str(target))
             if token:
                 kwargs["token"] = token
@@ -147,11 +252,42 @@ def download_job(job_id):
                 size_bytes=excluded.size_bytes""",
                 (row["source"], row["repo_id"], row["model_name"], row["revision"],
                  tags, str(target), count, size, now()))
-        update_job(job_id, status="completed", message=f"下载完成：{count} 个文件，{size/1024**3:.2f} GiB",
-                   finished_at=now())
+        # Conditional so a pause that lands at the last second keeps status='paused'
+        # (the files are complete; resume just verifies and finishes quickly).
+        with db() as c:
+            c.execute("""UPDATE jobs SET status='completed', message=?, finished_at=?, updated_at=?,
+                progress_bytes=?, total_bytes=?, speed_bps=0
+                WHERE id=? AND status='downloading'""",
+                (f"下载完成：{count} 个文件，{fmt_size(size)}", now(), now(), size, size, job_id))
     except Exception as e:
         log.exception("Download job %s failed", job_id)
-        update_job(job_id, status="failed", message=f"{type(e).__name__}: {str(e)[:700]}")
+        with db() as c:
+            c.execute("""UPDATE jobs SET status='failed', message=?, updated_at=?, speed_bps=0
+                WHERE id=? AND status='downloading'""", (f"{type(e).__name__}: {str(e)[:700]}", now(), job_id))
+
+def schedule_download(job_id):
+    pool.submit(spawn_download, job_id)
+
+def spawn_download(job_id):
+    """Run one download in a subprocess so /pause can terminate it mid-flight.
+
+    The scheduler thread holds a MAX_DOWNLOADS slot while joining; killing the
+    child on pause ends the join and frees the slot immediately.
+    """
+    p = multiprocessing.get_context("spawn").Process(target=download_job, args=(job_id,), daemon=True)
+    p.start()
+    with lock:
+        active[job_id] = p
+    try:
+        p.join()
+    finally:
+        with lock:
+            active.pop(job_id, None)
+        # A killed/crashed child cannot write its own status; if the row still says
+        # downloading, the child died without reaching the handlers above.
+        with db() as c:
+            c.execute("UPDATE jobs SET status='failed', message='下载进程异常退出', updated_at=? WHERE id=? AND status='downloading'",
+                      (now(), job_id))
 
 class DownloadRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
@@ -160,10 +296,11 @@ class DownloadRequest(BaseModel):
 
 def startup():
     init_db()
+    threading.Thread(target=progress_watcher, daemon=True, name="progress-watcher").start()
     with db() as c:
         ids = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE status='queued'")]
     for job_id in ids:
-        pool.submit(download_job, job_id)
+        schedule_download(job_id)
 
 @app.get("/", response_class=HTMLResponse)
 def home():
@@ -173,11 +310,21 @@ def home():
 def create_download(req: DownloadRequest):
     try:
         source, repo, parsed_revision, name = parse_model_url(req.url)
-        revision = (req.revision or parsed_revision).strip()
+        # Revision must stay independent of the model ID:
+        # user input > revision parsed from the URL > platform default (HF: main, ModelScope: master).
+        user_revision = (req.revision or "").strip()
+        if source == "modelscope":
+            revision = user_revision or parsed_revision or "master"
+            # A model name must never be sent to ModelScope as a revision (it 404s).
+            if revision == repo.split("/")[-1]:
+                revision = "master"
+        else:
+            revision = user_revision or parsed_revision or "main"
         if not revision or revision.startswith("/") or ".." in revision.split("/"):
             raise ValueError("版本号无效")
         tags = sorted({t.strip()[:40] for t in req.tags if t.strip()})[:30]
         target = model_target(source, repo, revision)
+        log.info("Download request: source=%s, repo=%s, revision=%s", source, repo, revision)
     except ValueError as e:
         raise HTTPException(400, str(e))
     with db() as c:
@@ -185,11 +332,11 @@ def create_download(req: DownloadRequest):
                              (source, repo, revision)).fetchone()
         if existing:
             return {"id": existing["id"], "status": existing["status"], "duplicate": True}
-        cur = c.execute("""INSERT INTO jobs(source,repo_id,revision,model_name,tags,status,message,target,created_at,updated_at)
-            VALUES(?,?,?,?,?,'queued','等待下载',?,?,?)""",
-            (source, repo, name, revision, json.dumps(tags, ensure_ascii=False), str(target), now(), now()))
+        cur = c.execute("""INSERT INTO jobs(source,repo_id,revision,model_name,tags,status,message,target,created_at,updated_at,original_url)
+            VALUES(?,?,?,?,?,'queued','等待下载',?,?,?,?)""",
+            (source, repo, revision, name, json.dumps(tags, ensure_ascii=False), str(target), now(), now(), req.url))
         job_id = cur.lastrowid
-    pool.submit(download_job, job_id)
+    schedule_download(job_id)
     return {"id": job_id, "status": "queued", "duplicate": False}
 
 @app.get("/api/jobs")
@@ -225,7 +372,39 @@ def retry(job_id: int):
         if row["status"] not in ("failed",):
             raise HTTPException(409, "只有失败任务可以重试")
         c.execute("UPDATE jobs SET status='queued',message='手动重试',updated_at=?,finished_at='' WHERE id=?", (now(), job_id))
-    pool.submit(download_job, job_id)
+    schedule_download(job_id)
+    return {"ok": True}
+
+@app.post("/api/jobs/{job_id}/pause")
+def pause(job_id: int):
+    with db() as c:
+        cur = c.execute("UPDATE jobs SET status='paused', message='已暂停（文件已保留，可继续）', updated_at=? WHERE id=? AND status='downloading'",
+                        (now(), job_id))
+        if not cur.rowcount:
+            row = c.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            raise HTTPException(404 if not row else 409,
+                                 "任务不存在" if not row else f"当前状态 {row['status']} 不可暂停")
+    # Status was claimed first; the child's own final write is conditional on
+    # status='downloading' and therefore cannot overwrite 'paused'.
+    with lock:
+        proc = active.get(job_id)
+    if proc and proc.is_alive():
+        proc.terminate()
+        proc.join(10)
+        if proc.is_alive():
+            proc.kill()
+    return {"ok": True}
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: int):
+    with db() as c:
+        cur = c.execute("UPDATE jobs SET status='queued', message='已继续，等待调度', updated_at=? WHERE id=? AND status='paused'",
+                        (now(), job_id))
+        if not cur.rowcount:
+            row = c.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            raise HTTPException(404 if not row else 409,
+                                "任务不存在" if not row else f"当前状态 {row['status']} 不可继续")
+    schedule_download(job_id)
     return {"ok": True}
 
 @app.get("/api/health")
@@ -248,6 +427,11 @@ table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:12px 9px
 .pill{display:inline-block;padding:4px 8px;border-radius:20px;background:#253650;color:#bcd2f5;font-size:11px;margin:2px}.completed{color:var(--green)}.failed{color:#ff9d9d}.downloading{color:#ffd17c}
 .tabs{display:flex;gap:8px;margin-bottom:14px}.tabs button{margin:0}.tabs button.active{background:#6c9eff;color:#071225}
 .empty{padding:25px;text-align:center;color:var(--muted)}.url{word-break:break-all}
+.queued{color:#9db4d8}.paused{color:#9db4d8}.bar{height:9px;background:#1a2438;border-radius:6px;overflow:hidden;margin:8px 0 4px;max-width:420px}
+.fill{height:100%;background:linear-gradient(90deg,#3f7bff,#5dd6a0);transition:width .6s ease}
+.bar.indet .fill{width:35%;animation:indet 1.1s infinite ease-in-out}
+@keyframes indet{0%{margin-left:-35%}100%{margin-left:100%}}.bar.fail .fill{background:#c96a6a}
+.detail{font-size:12px;color:var(--muted)}.queued-blink{animation:blink 1.4s infinite}@keyframes blink{50%{opacity:.4}}
 @media(max-width:700px){main{margin:20px auto}.row{grid-template-columns:1fr}.panel{padding:15px}table{font-size:12px}th,td{padding:9px 5px}.hide-mobile{display:none}}
 </style></head><body><main>
 <div class="top"><div><h1>AI Model Hub</h1><div class="muted">Hugging Face · ModelScope · NAS 模型仓库</div></div><span class="pill">SELF-HOSTED</span></div>
@@ -272,11 +456,28 @@ notice.textContent=d.duplicate?'相同版本已有下载任务':'任务已加入
 }catch(e){notice.textContent=e.message}}
 function showTab(t){tab=t;document.getElementById('jobsView').hidden=t!=='jobs';document.getElementById('modelsView').hidden=t!=='models';document.getElementById('jobsTab').className=t==='jobs'?'active':'secondary';document.getElementById('modelsTab').className=t==='models'?'active':'secondary';refresh()}
 async function retry(id){try{await api('/api/jobs/'+id+'/retry',{method:'POST'});refresh()}catch(e){alert(e.message)}}
+async function pause(id){try{await api('/api/jobs/'+id+'/pause',{method:'POST'});refresh()}catch(e){alert(e.message)}}
+async function resume(id){try{await api('/api/jobs/'+id+'/resume',{method:'POST'});refresh()}catch(e){alert(e.message)}}
+function fmtBytes(b){b=Number(b)||0;if(b<1)return '0 B';const u=['B','KB','MB','GB','TB','PB'];let i=0;while(b>=1024&&i<u.length-1){b/=1024;i++}return (i===0?b.toFixed(0):b.toFixed(1))+' '+u[i]}
+function elapsed(iso){if(!iso)return '';const ms=Date.now()-new Date(iso).getTime();if(!(ms>=0))return '';const s=Math.floor(ms/1000),m=Math.floor(s/60),h=Math.floor(m/60);return h?`${h} 小时 ${m%60} 分`:(m?`${m} 分 ${s%60} 秒`:`${s} 秒`)}
+function progressHtml(j){
+if(j.status==='downloading'||j.status==='paused'){
+const known=j.total_bytes>0,pct=known?Math.min(99,j.progress_bytes/j.total_bytes*100):0;
+const cls='bar'+(known?'':(j.status==='downloading'?' indet':''));
+const bar=`<div class="${cls}">${known?`<div class="fill" style="width:${pct.toFixed(1)}%"></div>`:'<div class="fill"></div>'}</div>`;
+const info=[known?`${fmtBytes(j.progress_bytes)} / ${fmtBytes(j.total_bytes)}（${pct.toFixed(1)}%）`:`已下载 ${fmtBytes(j.progress_bytes)}`];
+if(j.status==='downloading'){if(j.speed_bps>0)info.push(fmtBytes(j.speed_bps)+'/s');const e=elapsed(j.started_at);if(e)info.push('已运行 '+e)}
+return bar+`<div class="detail">${info.join(' · ')}</div>`}
+if(j.status==='failed'&&j.total_bytes>0&&j.progress_bytes>0){const pct=Math.min(100,j.progress_bytes/j.total_bytes*100).toFixed(1);
+return `<div class="bar fail"><div class="fill" style="width:${pct}%"></div></div><div class="detail">已下载 ${fmtBytes(j.progress_bytes)} / ${fmtBytes(j.total_bytes)}（${pct}%）</div>`}
+return ''}
+function jobRow(j){const prog=progressHtml(j),tags=(j.tags||[]).map(t=>`<span class="pill">${esc(t)}</span>`).join('');
+return `<tr><td><b>${esc(j.model_name)}</b><div class="muted url">${esc(j.repo_id)}</div><small class="muted">#${j.id}</small></td><td>${esc(j.source)}<div class="muted">${esc(j.revision)}</div></td><td class="${esc(j.status)}"><span${j.status==='queued'?' class="queued-blink"':''}>${esc(j.status)}</span>${prog}<div class="muted">${esc(j.message)}</div><div>${tags}</div></td><td>${j.status==='failed'?`<button class="secondary" onclick="retry(${j.id})">重试</button>`:j.status==='downloading'?`<button class="secondary" onclick="pause(${j.id})">暂停</button>`:j.status==='paused'?`<button class="secondary" onclick="resume(${j.id})">继续</button>`:'—'}</td></tr>`}
 async function refresh(){try{
-let js=await api('/api/jobs');document.getElementById('jobs').innerHTML=js.map(j=>`<tr><td><b>${esc(j.model_name)}</b><div class="muted url">${esc(j.repo_id)}</div><small class="muted">#${j.id}</small></td><td>${esc(j.source)}<div class="muted">${esc(j.revision)}</div></td><td class="${esc(j.status)}">${esc(j.status)}<div class="muted">${esc(j.message)}</div><div>${(j.tags||[]).map(t=>`<span class="pill">${esc(t)}</span>`).join('')}</div></td><td>${j.status==='failed'?`<button class="secondary" onclick="retry(${j.id})">重试</button>`:'—'}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">暂无下载任务</td></tr>';
+let js=await api('/api/jobs');document.getElementById('jobs').innerHTML=js.map(jobRow).join('')||'<tr><td colspan="4" class="empty">暂无下载任务</td></tr>';
 if(tab==='models'){let ms=await api('/api/models');document.getElementById('models').innerHTML=ms.map(m=>`<tr><td><b>${esc(m.model_name)}</b><div class="muted url">${esc(m.repo_id)}</div><small class="muted">${esc(m.path)}</small></td><td>${esc(m.source)}<div class="muted">${esc(m.revision)}</div></td><td>${m.files_count} 个文件<div class="muted">${(m.size_bytes/1024**3).toFixed(2)} GiB</div></td><td>${(m.tags||[]).map(t=>`<span class="pill">${esc(t)}</span>`).join('')}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">模型库为空</td></tr>'}
 }catch(e){console.error(e)}}
-refresh();setInterval(refresh,4000);
+refresh();setInterval(refresh,3000);
 </script></body></html>"""
 
 if __name__ == "__main__":
